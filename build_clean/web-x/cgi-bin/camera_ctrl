@@ -60,6 +60,25 @@ sanitize_str() {
     printf '%s' "$1" | awk 'BEGIN{ORS=""} { gsub(/[\r\n"\\`$]/, ""); printf "%s", $0 }'
 }
 
+# Numeric sanitizers (avoid JSON/shell injection via numeric fields)
+num_int() {
+    _n="$1"
+    _d="$2"
+    case "$_n" in
+        ''|*[!0-9]*) _n="$_d" ;;
+    esac
+    printf '%s' "$_n"
+}
+
+num_bool() {
+    case "$1" in
+        true|false) printf '%s' "$1" ;;
+        1) printf 'true' ;;
+        0) printf 'false' ;;
+        *) printf '%s' "$2" ;;
+    esac
+}
+
 CMD=$(get_param "cmd")
 CFG_FILE="/mnt/mtd/Config/CameraSettings.json"
 mkdir -p /mnt/mtd/Config 2>/dev/null
@@ -69,7 +88,106 @@ mkdir -p /mnt/mtd/Config 2>/dev/null
 # -------------------------------------------------------------
 if [ "$CMD" = "reboot" ]; then
     echo '{"status": "ok", "message": "Камера перезагружается..."}'
-    (sleep 1 && sync && reboot) >/dev/null 2>&1 &
+    touch /var/tmp/reboot_pending 2>/dev/null
+    (
+        MOTOR=/proc/XmMotor
+        LOCKDIR=/var/tmp/ptz.lock
+        PP=/mnt/mtd/Config/PresetPos
+        _acquired=0
+
+        # Wait for any in-flight PTZ move before snapshotting the motor position.
+        _w=0
+        if [ -e "$MOTOR" ]; then
+            while [ "$_w" -lt 160 ]; do
+                _a=$(awk -F: '/^action/{gsub(/[[:space:]]/,"",$2); print $2; exit}' "$MOTOR" 2>/dev/null)
+                [ -z "$_a" ] && break
+                [ "$_a" = "65535" ] && break
+                sleep 0.15
+                _w=$((_w + 1))
+            done
+        fi
+
+        _l=0
+        _e=0
+        while [ "$_l" -lt 600 ]; do
+            if mkdir "$LOCKDIR" 2>/dev/null; then
+                echo "$$" > "$LOCKDIR/pid" 2>/dev/null
+                _acquired=1
+                break
+            fi
+            _lp=$(cat "$LOCKDIR/pid" 2>/dev/null)
+            if [ -n "$_lp" ]; then
+                _e=0
+                if ! kill -0 "$_lp" 2>/dev/null; then
+                    rm -rf "$LOCKDIR" 2>/dev/null
+                    continue
+                fi
+            else
+                _e=$((_e + 1))
+                if [ "$_e" -ge 30 ]; then
+                    rm -rf "$LOCKDIR" 2>/dev/null
+                    _e=0
+                    continue
+                fi
+            fi
+            _l=$((_l + 1))
+            sleep 0.1
+        done
+
+        # Motor can only settle once we hold the lock (no new setstep can race us).
+        # Let a just-written setstep flip action away from idle before polling.
+        sleep 0.5
+        _w=0
+        if [ -e "$MOTOR" ]; then
+            while [ "$_w" -lt 160 ]; do
+                _a=$(awk -F: '/^action/{gsub(/[[:space:]]/,"",$2); print $2; exit}' "$MOTOR" 2>/dev/null)
+                [ -z "$_a" ] && break
+                [ "$_a" = "65535" ] && break
+                sleep 0.15
+                _w=$((_w + 1))
+            done
+
+            _M=$(cat "$MOTOR" 2>/dev/null)
+            X=$(printf '%s\n' "$_M" | awk '/-------------- motor x/{f=1; next} /-------------- motor y/{f=0} f && /curr step/{print $4; exit}')
+            Y=$(printf '%s\n' "$_M" | awk '/-------------- motor y/{f=1} f && /curr step/{print $4; exit}')
+            case "$X" in ''|*[!0-9]*) X="" ;; esac
+            case "$Y" in ''|*[!0-9]*) Y="" ;; esac
+
+            # Native App persists PresetPos asynchronously (up to ~30s after idle), so
+            # reboot right after a move would boot from a stale step and desync the
+            # logical position from the optics. Write the settled step now.
+            if [ -n "$X" ] && [ -n "$Y" ]; then
+                TMP=/var/tmp/pp_reboot.$$
+                head -c 2048 "$PP" > "$TMP" 2>/dev/null
+                [ -s "$TMP" ] || head -c 2048 /dev/zero > "$TMP"
+                X0=$(printf '%03o' $((X & 255)))
+                X1=$(printf '%03o' $(((X >> 8) & 255)))
+                X2=$(printf '%03o' $(((X >> 16) & 255)))
+                X3=$(printf '%03o' $(((X >> 24) & 255)))
+                Y0=$(printf '%03o' $((Y & 255)))
+                Y1=$(printf '%03o' $(((Y >> 8) & 255)))
+                Y2=$(printf '%03o' $(((Y >> 16) & 255)))
+                Y3=$(printf '%03o' $(((Y >> 24) & 255)))
+                printf "\\${X0}\\${X1}\\${X2}\\${X3}\\${Y0}\\${Y1}\\${Y2}\\${Y3}\\000\\000\\000\\000\\001\\000\\000\\000" >> "$TMP"
+                head -c 2016 /dev/zero >> "$TMP"
+                if mv -f "$TMP" "$PP" 2>/dev/null; then
+                    :
+                else
+                    cat "$TMP" > "$PP" 2>/dev/null
+                    rm -f "$TMP" 2>/dev/null
+                fi
+                sync
+            fi
+        fi
+
+        if [ "$_acquired" = "1" ]; then
+            rm -rf "$LOCKDIR" 2>/dev/null
+        fi
+        sync
+        sleep 1
+        sync
+        reboot
+    ) >/dev/null 2>&1 &
     exit 0
 fi
 
@@ -112,6 +230,13 @@ if [ "$CMD" = "get" ]; then
   "hlc": 0,
   "style": "typedefault",
   "white_balance": "Auto",
+  "wb_level": 128,
+  "ae_sensitivity": 5,
+  "exposure_level": 0,
+  "gain_auto": 1,
+  "gain": 50,
+  "shutter_min": "0x00000010",
+  "shutter_max": "0x00010000",
   "daynight": "Auto",
   "dnc_threshold": 30,
   "denoise": 3,
@@ -164,6 +289,123 @@ EOF
 fi
 
 # -------------------------------------------------------------
+# COMMAND: DIAGNOSTICS / STATUS
+# -------------------------------------------------------------
+if [ "$CMD" = "diag" ]; then
+    _clean() { printf '%s' "$1" | sed 's/["\\]//g; s/\r//g' | awk 'BEGIN{ORS=" "} {print}' | sed 's/[[:space:]]*$//'; }
+    # busybox on this image has no uptime/df/ip applets: read the proc/sysfs sources directly.
+    UPTIME=$(_clean "$(awk '{s=int($1); d=int(s/86400); h=int((s%86400)/3600); m=int((s%3600)/60); if(d>0) printf "%dd %dh %dm",d,h,m; else if(h>0) printf "%dh %dm",h,m; else printf "%dm %ds",m,s%60}' /proc/uptime 2>/dev/null)")
+    MEM=$(_clean "$(free 2>/dev/null | awk 'NR==2{printf "%s/%s KB", $3, $2}')")
+    LOAD=$(_clean "$(cat /proc/loadavg 2>/dev/null | awk '{print $1,$2,$3}')")
+    DISK_USED_KB=$(ls -lR /mnt/mtd 2>/dev/null | awk '/^-/{s+=$5} END{printf "%d", s/1024}')
+    [ -z "$DISK_USED_KB" ] && DISK_USED_KB=0
+    DISK_TOT_KB=0
+    [ -r /sys/block/mtdblock5/size ] && DISK_TOT_KB=$(( $(cat /sys/block/mtdblock5/size 2>/dev/null) / 2 ))
+    if [ "$DISK_TOT_KB" -gt 0 ] 2>/dev/null; then
+        DISK_PCT=$(( DISK_USED_KB * 100 / DISK_TOT_KB ))
+        DISK="$(_clean "${DISK_USED_KB}/${DISK_TOT_KB} KB (${DISK_PCT}%)")"
+    else
+        DISK="$(_clean "${DISK_USED_KB} KB")"
+    fi
+    FW_VER=$(_clean "$(awk -F: '/BuildTime:/{t=$2; gsub(/[^0-9]/,"",t); if(length(t)>=12) printf "%s-%s-%s %s:%s", substr(t,1,4),substr(t,5,2),substr(t,7,2),substr(t,9,2),substr(t,11,2); else print t; exit}' /mnt/custom/xm_version/buildtime 2>/dev/null)")
+    IP_ADDR=$(_clean "$(sed -n 's/.*"ip"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /var/tmp/wifi_status.json 2>/dev/null | head -n 1)")
+    if [ -z "$IP_ADDR" ]; then
+        IP_ADDR=$(_clean "$(ifconfig 2>/dev/null | awk '/inet addr:/{sub(/^.*inet addr:/,""); sub(/[[:space:]].*/,""); if($0 !~ /^127\./) {print; exit}}')")
+    fi
+    WIFI=$(cat /var/tmp/wifi_status.json 2>/dev/null)
+    WIFI=$(printf '%s' "$WIFI" | sed 's/\r//g')
+    [ -z "$WIFI" ] && WIFI='{}'
+    echo "{\"status\":\"ok\",\"uptime\":\"$UPTIME\",\"memory\":\"$MEM\",\"load\":\"$LOAD\",\"disk\":\"$DISK\",\"fw\":\"$FW_VER\",\"ip\":\"$IP_ADDR\",\"wifi\":$WIFI}"
+    exit 0
+fi
+
+# -------------------------------------------------------------
+# COMMAND: EXPORT CONFIG (backup)
+# -------------------------------------------------------------
+if [ "$CMD" = "export_config" ]; then
+    if [ -f "$CFG_FILE" ]; then
+        cat "$CFG_FILE"
+    else
+        echo '{"status":"error","message":"No config file"}'
+    fi
+    exit 0
+fi
+
+# -------------------------------------------------------------
+# COMMAND: IMPORT CONFIG (restore) - expects config_json param
+# -------------------------------------------------------------
+if [ "$CMD" = "import_config" ]; then
+    CFG_JSON=$(get_param "config_json")
+    if [ -z "$CFG_JSON" ]; then
+        echo '{"status":"error","message":"config_json is required"}'
+        exit 0
+    fi
+    # basic sanity check
+    echo "$CFG_JSON" | grep -q '"brightness"' || { echo '{"status":"error","message":"Invalid config"}'; exit 0; }
+    CFG_TMP="${CFG_FILE}.tmp"
+    printf '%s\n' "$CFG_JSON" > "$CFG_TMP" && mv -f "$CFG_TMP" "$CFG_FILE" && sync
+    echo '{"status":"ok","message":"Config imported. Re-apply settings to activate."}'
+    exit 0
+fi
+
+# -------------------------------------------------------------
+# COMMAND: PROFILES (save/list/load/delete) - image settings presets
+# -------------------------------------------------------------
+PROFILES_DIR="/mnt/mtd/Config/profiles"
+mkdir -p "$PROFILES_DIR" 2>/dev/null
+
+sanitize_name() {
+    printf '%s' "$1" | sed 's/[^A-Za-z0-9._-]/_/g' | head -c 48
+}
+
+if [ "$CMD" = "list_profiles" ]; then
+    echo -n '{"status":"ok","profiles":['
+    FIRST=1
+    for f in "$PROFILES_DIR"/*.json; do
+        [ -f "$f" ] || continue
+        BN=$(basename "$f" .json)
+        [ $FIRST -eq 0 ] && echo -n ','
+        echo -n "\"$BN\""
+        FIRST=0
+    done
+    echo ']}'
+    exit 0
+fi
+
+if [ "$CMD" = "save_profile" ]; then
+    PNAME=$(sanitize_name "$(get_param "name")")
+    [ -z "$PNAME" ] && { echo '{"status":"error","message":"name required"}'; exit 0; }
+    if [ -f "$CFG_FILE" ]; then
+        cp "$CFG_FILE" "$PROFILES_DIR/$PNAME.json" && sync
+        echo "{\"status\":\"ok\",\"message\":\"Profile saved\",\"name\":\"$PNAME\"}"
+    else
+        echo '{"status":"error","message":"No current config"}'
+    fi
+    exit 0
+fi
+
+if [ "$CMD" = "load_profile" ]; then
+    PNAME=$(sanitize_name "$(get_param "name")")
+    [ -z "$PNAME" ] && { echo '{"status":"error","message":"name required"}'; exit 0; }
+    if [ -f "$PROFILES_DIR/$PNAME.json" ]; then
+        cp "$PROFILES_DIR/$PNAME.json" "$CFG_FILE" && sync
+        # return the loaded config for UI
+        cat "$CFG_FILE"
+    else
+        echo '{"status":"error","message":"Profile not found"}'
+    fi
+    exit 0
+fi
+
+if [ "$CMD" = "delete_profile" ]; then
+    PNAME=$(sanitize_name "$(get_param "name")")
+    [ -z "$PNAME" ] && { echo '{"status":"error","message":"name required"}'; exit 0; }
+    rm -f "$PROFILES_DIR/$PNAME.json"
+    echo "{\"status\":\"ok\",\"message\":\"Profile deleted\",\"name\":\"$PNAME\"}"
+    exit 0
+fi
+
+# -------------------------------------------------------------
 # COMMAND: SET CONFIGURATION
 # -------------------------------------------------------------
 BRIGHTNESS=$(get_param "brightness")
@@ -179,6 +421,13 @@ WDR_GAIN=$(get_param "wdr_gain")
 HLC=$(get_param "hlc")
 STYLE=$(get_param "style")
 WHITE_BALANCE=$(get_param "white_balance")
+WB_LEVEL=$(get_param "wb_level")
+AE_SENSITIVITY=$(get_param "ae_sensitivity")
+EXPOSURE_LEVEL=$(get_param "exposure_level")
+GAIN_AUTO=$(get_param "gain_auto")
+GAIN=$(get_param "gain")
+SHUTTER_MIN=$(get_param "shutter_min")
+SHUTTER_MAX=$(get_param "shutter_max")
 
 DAYNIGHT=$(get_param "daynight")
 DNC_THRESHOLD=$(get_param "dnc_threshold")
@@ -249,6 +498,13 @@ read_cfg_val() {
 [ -z "$HLC" ] && HLC=$(read_cfg_val "hlc")
 [ -z "$STYLE" ] && STYLE=$(read_cfg_val "style")
 [ -z "$WHITE_BALANCE" ] && WHITE_BALANCE=$(read_cfg_val "white_balance")
+[ -z "$WB_LEVEL" ] && WB_LEVEL=$(read_cfg_val "wb_level")
+[ -z "$AE_SENSITIVITY" ] && AE_SENSITIVITY=$(read_cfg_val "ae_sensitivity")
+[ -z "$EXPOSURE_LEVEL" ] && EXPOSURE_LEVEL=$(read_cfg_val "exposure_level")
+[ -z "$GAIN_AUTO" ] && GAIN_AUTO=$(read_cfg_val "gain_auto")
+[ -z "$GAIN" ] && GAIN=$(read_cfg_val "gain")
+[ -z "$SHUTTER_MIN" ] && SHUTTER_MIN=$(read_cfg_val "shutter_min")
+[ -z "$SHUTTER_MAX" ] && SHUTTER_MAX=$(read_cfg_val "shutter_max")
 [ -z "$DAYNIGHT" ] && DAYNIGHT=$(read_cfg_val "daynight")
 [ -z "$DNC_THRESHOLD" ] && DNC_THRESHOLD=$(read_cfg_val "dnc_threshold")
 [ -z "$DENOISE" ] && DENOISE=$(read_cfg_val "denoise")
@@ -308,6 +564,13 @@ read_cfg_val() {
 [ -z "$HLC" ] && HLC=0
 [ -z "$STYLE" ] && STYLE="typedefault"
 [ -z "$WHITE_BALANCE" ] && WHITE_BALANCE="Auto"
+[ -z "$WB_LEVEL" ] && WB_LEVEL=128
+[ -z "$AE_SENSITIVITY" ] && AE_SENSITIVITY=5
+[ -z "$EXPOSURE_LEVEL" ] && EXPOSURE_LEVEL=0
+[ -z "$GAIN_AUTO" ] && GAIN_AUTO=1
+[ -z "$GAIN" ] && GAIN=50
+[ -z "$SHUTTER_MIN" ] && SHUTTER_MIN="0x00000010"
+[ -z "$SHUTTER_MAX" ] && SHUTTER_MAX="0x00010000"
 
 [ -z "$DAYNIGHT" ] && DAYNIGHT="Auto"
 [ -z "$DNC_THRESHOLD" ] && DNC_THRESHOLD=30
@@ -359,6 +622,57 @@ read_cfg_val() {
 
 [ -z "$DEVICE_NAME" ] && DEVICE_NAME="CleanCam-GK7201"
 
+# Validate numeric/boolean fields (prevent JSON/shell injection and bad ranges)
+BRIGHTNESS=$(num_int "$BRIGHTNESS" 50)
+CONTRAST=$(num_int "$CONTRAST" 50)
+SATURATION=$(num_int "$SATURATION" 50)
+HUE=$(num_int "$HUE" 50)
+SHARPNESS=$(num_int "$SHARPNESS" 50)
+WDR_GAIN=$(num_int "$WDR_GAIN" 50)
+HLC=$(num_int "$HLC" 0)
+WB_LEVEL=$(num_int "$WB_LEVEL" 128)
+AE_SENSITIVITY=$(num_int "$AE_SENSITIVITY" 5)
+EXPOSURE_LEVEL=$(num_int "$EXPOSURE_LEVEL" 0)
+GAIN_AUTO=$(num_int "$GAIN_AUTO" 1)
+GAIN=$(num_int "$GAIN" 50)
+DNC_THRESHOLD=$(num_int "$DNC_THRESHOLD" 30)
+DENOISE=$(num_int "$DENOISE" 3)
+WHITELIGHT_BRIGHTNESS=$(num_int "$WHITELIGHT_BRIGHTNESS" 50)
+WHITELIGHT_DURATION=$(num_int "$WHITELIGHT_DURATION" 60)
+FPS=$(num_int "$FPS" 12)
+BITRATE=$(num_int "$BITRATE" 1024)
+QUALITY=$(num_int "$QUALITY" 4)
+GOP=$(num_int "$GOP" 4)
+SUB_FPS=$(num_int "$SUB_FPS" 12)
+SUB_BITRATE=$(num_int "$SUB_BITRATE" 512)
+OSD_TIME_X=$(num_int "$OSD_TIME_X" 5800)
+OSD_TIME_Y=$(num_int "$OSD_TIME_Y" 512)
+OSD_TITLE_X=$(num_int "$OSD_TITLE_X" 256)
+OSD_TITLE_Y=$(num_int "$OSD_TITLE_Y" 512)
+FONT_SIZE=$(num_int "$FONT_SIZE" 24)
+MIC_VOLUME=$(num_int "$MIC_VOLUME" 80)
+SPK_VOLUME=$(num_int "$SPK_VOLUME" 80)
+MOTION_SENSITIVITY=$(num_int "$MOTION_SENSITIVITY" 3)
+TRACK_SENSITIVITY=$(num_int "$TRACK_SENSITIVITY" 1)
+TRACK_RETURN_TIME=$(num_int "$TRACK_RETURN_TIME" 60)
+TRACK_H_INVERT=$(num_int "$TRACK_H_INVERT" 1)
+TRACK_V_INVERT=$(num_int "$TRACK_V_INVERT" 0)
+TRACK_MIRROR_ADAPT=$(num_int "$TRACK_MIRROR_ADAPT" 1)
+PTZ_H_INVERT=$(num_int "$PTZ_H_INVERT" 0)
+PTZ_V_INVERT=$(num_int "$PTZ_V_INVERT" 0)
+
+FLIP=$(num_int "$FLIP" 0)
+MIRROR=$(num_int "$MIRROR" 0)
+
+SUB_ENABLE=$(num_bool "$SUB_ENABLE" true)
+OSD_TIME=$(num_bool "$OSD_TIME" true)
+OSD_TITLE=$(num_bool "$OSD_TITLE" true)
+OSD_WIFI=$(num_bool "$OSD_WIFI" false)
+AUDIO_ENABLE=$(num_bool "$AUDIO_ENABLE" true)
+MOTION_ENABLE=$(num_bool "$MOTION_ENABLE" true)
+MOTION_BEEP=$(num_bool "$MOTION_BEEP" false)
+TRACK_ENABLE=$(num_bool "$TRACK_ENABLE" false)
+
 # Sanitize string values against JSON/shell breaking chars
 OSD_NAME=$(sanitize_str "$OSD_NAME")
 DEVICE_NAME=$(sanitize_str "$DEVICE_NAME")
@@ -366,6 +680,9 @@ STYLE=$(sanitize_str "$STYLE")
 ANTI_FLICKER=$(sanitize_str "$ANTI_FLICKER")
 WDR=$(sanitize_str "$WDR")
 WHITE_BALANCE=$(sanitize_str "$WHITE_BALANCE")
+WB_LEVEL=$(sanitize_str "$WB_LEVEL")
+SHUTTER_MIN=$(sanitize_str "$SHUTTER_MIN")
+SHUTTER_MAX=$(sanitize_str "$SHUTTER_MAX")
 DAYNIGHT=$(sanitize_str "$DAYNIGHT")
 WHITELIGHT_MODE=$(sanitize_str "$WHITELIGHT_MODE")
 COMPRESSION=$(sanitize_str "$COMPRESSION")
@@ -378,7 +695,8 @@ OSD_TITLE_COLOR=$(sanitize_str "$OSD_TITLE_COLOR")
 
 # Save persistent configuration file
 CURR_TIME=$(date '+%Y-%m-%d %H:%M:%S')
-cat << EOF > "$CFG_FILE"
+CFG_TMP="${CFG_FILE}.tmp"
+cat << EOF > "$CFG_TMP"
 {
   "brightness": $BRIGHTNESS,
   "contrast": $CONTRAST,
@@ -393,6 +711,13 @@ cat << EOF > "$CFG_FILE"
   "hlc": $HLC,
   "style": "$STYLE",
   "white_balance": "$WHITE_BALANCE",
+  "wb_level": $WB_LEVEL,
+  "ae_sensitivity": $AE_SENSITIVITY,
+  "exposure_level": $EXPOSURE_LEVEL,
+  "gain_auto": $GAIN_AUTO,
+  "gain": $GAIN,
+  "shutter_min": "$SHUTTER_MIN",
+  "shutter_max": "$SHUTTER_MAX",
   "daynight": "$DAYNIGHT",
   "dnc_threshold": $DNC_THRESHOLD,
   "denoise": $DENOISE,
@@ -440,6 +765,8 @@ cat << EOF > "$CFG_FILE"
   "current_time": "$CURR_TIME"
 }
 EOF
+mv -f "$CFG_TMP" "$CFG_FILE"
+sync
 
 pos_to_coords() {
     case "$1" in
@@ -491,8 +818,20 @@ case "$DAYNIGHT" in
         ;;
 esac
 
+# WhiteBalance mode (Camera.Param.WhiteBalance). "Manual" kept for backward compat.
+# Numeric presets are experimental (SDK accepts 0x0..0x7 on tested cams, visual effect may vary).
 WB_HEX="0x00000001"
-[ "$WHITE_BALANCE" = "Manual" ] && WB_HEX="0x00000002"
+case "$WHITE_BALANCE" in
+    "Auto"|"1"|"0x00000001") WB_HEX="0x00000001" ;;
+    "Manual"|"2"|"0x00000002") WB_HEX="0x00000002" ;;
+    "0"|"0x00000000") WB_HEX="0x00000000" ;;
+    "3"|"0x00000003") WB_HEX="0x00000003" ;;
+    "4"|"0x00000004") WB_HEX="0x00000004" ;;
+    "5"|"0x00000005") WB_HEX="0x00000005" ;;
+    "6"|"0x00000006") WB_HEX="0x00000006" ;;
+    "7"|"0x00000007") WB_HEX="0x00000007" ;;
+    *) WB_HEX="0x00000001" ;;
+esac
 
 WDR_AUTOGAIN=1
 WDR_EFF_GAIN=$WDR_GAIN
@@ -519,19 +858,39 @@ HUE=$(clamp_1_100 "$HUE")
 [ "$SHARPNESS" -gt 100 ] 2>/dev/null && SHARPNESS=100
 ACUTANCE=$((SHARPNESS * 75))
 
+# Clamp WB_LEVEL 0..255 (VideoColor.Whitebalance manual correction)
+case "$WB_LEVEL" in
+    ''|*[!0-9]*) WB_LEVEL=128 ;;
+esac
+[ "$WB_LEVEL" -lt 0 ] 2>/dev/null && WB_LEVEL=0
+[ "$WB_LEVEL" -gt 255 ] 2>/dev/null && WB_LEVEL=255
+
+# Clamp exposure/gain controls
+[ "$AE_SENSITIVITY" -lt 0 ] 2>/dev/null && AE_SENSITIVITY=0
+[ "$AE_SENSITIVITY" -gt 10 ] 2>/dev/null && AE_SENSITIVITY=10
+[ "$EXPOSURE_LEVEL" -lt 0 ] 2>/dev/null && EXPOSURE_LEVEL=0
+[ "$EXPOSURE_LEVEL" -gt 6 ] 2>/dev/null && EXPOSURE_LEVEL=6
+[ "$GAIN_AUTO" -lt 0 ] 2>/dev/null && GAIN_AUTO=0
+[ "$GAIN_AUTO" -gt 1 ] 2>/dev/null && GAIN_AUTO=1
+[ "$GAIN" -lt 0 ] 2>/dev/null && GAIN=0
+[ "$GAIN" -gt 100 ] 2>/dev/null && GAIN=100
+# normalize shutter hex strings (fallback to safe defaults)
+case "$SHUTTER_MIN" in 0x[0-9A-Fa-f]*|0X[0-9A-Fa-f]*) ;; *) SHUTTER_MIN="0x00000010" ;; esac
+case "$SHUTTER_MAX" in 0x[0-9A-Fa-f]*|0X[0-9A-Fa-f]*) ;; *) SHUTTER_MAX="0x00010000" ;; esac
+
 CFG_BIN="/var/tmp/xm_setcfg"
 [ ! -x "$CFG_BIN" ] && CFG_BIN="/mnt/custom/xm_setcfg"
 [ ! -x "$CFG_BIN" ] && CFG_BIN="xm_setcfg"
 
 if [ -x "$CFG_BIN" ]; then
     # 1. Apply VideoColor
-    $CFG_BIN 1040 "{\"Name\":\"AVEnc.VideoColor\",\"AVEnc.VideoColor\":[[{\"Enable\":1,\"TimeSection\":\"1 00:00:00-24:00:00\",\"VideoColorParam\":{\"Acutance\":$ACUTANCE,\"Brightness\":$BRIGHTNESS,\"Contrast\":$CONTRAST,\"Gain\":0,\"Hue\":$HUE,\"Saturation\":$SATURATION,\"Whitebalance\":128}},{\"Enable\":0,\"TimeSection\":\"0 00:00:00-00:00:00\",\"VideoColorParam\":{\"Acutance\":$ACUTANCE,\"Brightness\":$BRIGHTNESS,\"Contrast\":$CONTRAST,\"Gain\":0,\"Hue\":$HUE,\"Saturation\":$SATURATION,\"Whitebalance\":128}}]]}" >/dev/null 2>&1
+    $CFG_BIN 1040 "{\"Name\":\"AVEnc.VideoColor\",\"AVEnc.VideoColor\":[[{\"Enable\":1,\"TimeSection\":\"1 00:00:00-24:00:00\",\"VideoColorParam\":{\"Acutance\":$ACUTANCE,\"Brightness\":$BRIGHTNESS,\"Contrast\":$CONTRAST,\"Gain\":0,\"Hue\":$HUE,\"Saturation\":$SATURATION,\"Whitebalance\":$WB_LEVEL}},{\"Enable\":0,\"TimeSection\":\"0 00:00:00-00:00:00\",\"VideoColorParam\":{\"Acutance\":$ACUTANCE,\"Brightness\":$BRIGHTNESS,\"Contrast\":$CONTRAST,\"Gain\":0,\"Hue\":$HUE,\"Saturation\":$SATURATION,\"Whitebalance\":$WB_LEVEL}}]]}" >/dev/null 2>&1
 
-    # 2. Apply Camera.Param (Flip, Mirror, DayNight, Denoise, AntiFlicker, Threshold; disable BLC boost & 256us floor)
-    $CFG_BIN 1040 "{\"Name\":\"Camera.Param\",\"Camera.Param\":[{\"AeSensitivity\":5,\"ApertureMode\":\"0x00000000\",\"BLCMode\":\"0x00000000\",\"DayNightColor\":\"$DN_VAL\",\"Day_nfLevel\":$DENOISE,\"DncThr\":$DNC_THRESHOLD,\"ElecLevel\":50,\"EsShutter\":\"0x00000000\",\"ExposureParam\":{\"LeastTime\":\"0x00000010\",\"Level\":0,\"MostTime\":\"0x00010000\"},\"GainParam\":{\"AutoGain\":1,\"Gain\":50},\"IRCUTMode\":1,\"InfraredSwap\":0,\"IrcutSwap\":0,\"Night_nfLevel\":$DENOISE,\"PictureFlip\":\"$FLIP_HEX\",\"PictureMirror\":\"$MIRROR_HEX\",\"RejectFlicker\":\"$AF_HEX\",\"WhiteBalance\":\"$WB_HEX\"}]}" >/dev/null 2>&1
+    # 2. Apply Camera.Param (managed fields + explicit exposure/gain controls; do not touch unmanaged AE/BLC/IR-cut fields)
+    $CFG_BIN 1040 "{\"Name\":\"Camera.Param\",\"Camera.Param\":[{\"AeSensitivity\":$AE_SENSITIVITY,\"DayNightColor\":\"$DN_VAL\",\"Day_nfLevel\":$DENOISE,\"DncThr\":$DNC_THRESHOLD,\"ExposureParam\":{\"LeastTime\":\"$SHUTTER_MIN\",\"Level\":$EXPOSURE_LEVEL,\"MostTime\":\"$SHUTTER_MAX\"},\"GainParam\":{\"AutoGain\":$GAIN_AUTO,\"Gain\":$GAIN},\"Night_nfLevel\":$DENOISE,\"PictureFlip\":\"$FLIP_HEX\",\"PictureMirror\":\"$MIRROR_HEX\",\"RejectFlicker\":\"$AF_HEX\",\"WhiteBalance\":\"$WB_HEX\"}]}" >/dev/null 2>&1
 
-    # 3. Apply Camera.ParamEx (WDR, Style, HLC, PreventOverExpo)
-    $CFG_BIN 1040 "{\"Name\":\"Camera.ParamEx\",\"Camera.ParamEx\":[{\"BroadTrends\":{\"AutoGain\":$WDR_AUTOGAIN,\"Gain\":$WDR_EFF_GAIN},\"LightRestrainLevel\":$HLC,\"LowLuxMode\":0,\"PreventOverExpo\":1,\"Style\":\"$STYLE\"}]}" >/dev/null 2>&1
+    # 3. Apply Camera.ParamEx (only fields managed by UI; preserve device-managed low-light/exposure extras)
+    $CFG_BIN 1040 "{\"Name\":\"Camera.ParamEx\",\"Camera.ParamEx\":[{\"BroadTrends\":{\"AutoGain\":$WDR_AUTOGAIN,\"Gain\":$WDR_EFF_GAIN},\"LightRestrainLevel\":$HLC,\"Style\":\"$STYLE\"}]}" >/dev/null 2>&1
 
     # 4. Apply Camera.WhiteLight (LED Spotlight)
     $CFG_BIN 1040 "{\"Name\":\"Camera.WhiteLight\",\"Camera.WhiteLight\":{\"Brightness\":$WHITELIGHT_BRIGHTNESS,\"MoveTrigLight\":{\"Duration\":$WHITELIGHT_DURATION,\"Level\":3},\"WorkMode\":\"$WHITELIGHT_MODE\"}}" >/dev/null 2>&1
@@ -580,5 +939,5 @@ fi
 touch /var/tmp/ha_osd.reload 2>/dev/null
 killall -HUP xm_ha_osd 2>/dev/null
 sync &
-echo '{"status": "ok", "message": "Все параметры камеры успешно применены и сохранены во flash!"}'
+echo '{"status": "ok", "message": "Settings applied and saved."}'
 exit 0

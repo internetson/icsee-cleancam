@@ -54,22 +54,112 @@ if [ -z "$STEP" ] && [ -n "$2" ]; then
 fi
 
 [ -z "$STEP" ] && STEP=4
+case "$STEP" in ''|*[!0-9]*) STEP=4 ;; esac
 if [ "$STEP" -le 10 ]; then
     STEP=$((STEP * 30))
 fi
 
-if [ -e /proc/XmMotor ]; then
+MOTOR=/proc/XmMotor
+LOCKDIR=/var/tmp/ptz.lock
+REBOOT_FLAG=/var/tmp/reboot_pending
+LOCKED=0
+
+# All motor writes go through this directory lock (mkdir is atomic). The motor
+# driver only reports action 65535 when idle; every read or write waits for it
+# so a relative move or preset save can never capture an intermediate step.
+motor_action() {
+    awk -F: '/^action/{gsub(/[[:space:]]/,"",$2); print $2; exit}' "$MOTOR" 2>/dev/null
+}
+
+release_lock() {
+    if [ "$LOCKED" = "1" ]; then
+        rm -rf "$LOCKDIR" 2>/dev/null
+        LOCKED=0
+    fi
+}
+trap 'release_lock' EXIT INT TERM HUP
+
+acquire_lock() {
+    _l=0
+    _e=0
+    while ! mkdir "$LOCKDIR" 2>/dev/null; do
+        _lp=$(cat "$LOCKDIR/pid" 2>/dev/null)
+        if [ -n "$_lp" ]; then
+            _e=0
+            if ! kill -0 "$_lp" 2>/dev/null; then
+                rm -rf "$LOCKDIR" 2>/dev/null
+                continue
+            fi
+        else
+            _e=$((_e + 1))
+            if [ "$_e" -ge 30 ]; then
+                rm -rf "$LOCKDIR" 2>/dev/null
+                _e=0
+                continue
+            fi
+        fi
+        _l=$((_l + 1))
+        if [ "$_l" -ge 600 ]; then
+            rm -rf "$LOCKDIR" 2>/dev/null
+            _l=0
+            continue
+        fi
+        sleep 0.1
+    done
+    echo "$$" > "$LOCKDIR/pid" 2>/dev/null
+    LOCKED=1
+}
+
+wait_motor_idle() {
+    _w=0
+    while [ "$_w" -lt 160 ]; do
+        _a=$(motor_action)
+        [ -z "$_a" ] && return 0
+        if [ "$_a" = "65535" ]; then
+            sleep 0.05
+            return 0
+        fi
+        sleep 0.15
+        _w=$((_w + 1))
+    done
+    return 1
+}
+
+# The driver updates action a beat after setstep is written, so never trust the
+# first 65535 read after issuing a move. Wait for the move to actually start and
+# then finish, holding the PTZ lock so no second command can retarget mid-move.
+wait_motion_cycle() {
+    _s=0
+    _w=0
+    while [ "$_w" -lt 260 ]; do
+        _a=$(motor_action)
+        if [ -z "$_a" ]; then
+            return 0
+        fi
+        if [ "$_a" != "65535" ]; then
+            _s=1
+        elif [ "$_s" = "1" ]; then
+            sleep 0.1
+            return 0
+        elif [ "$_w" -ge 20 ]; then
+            return 0
+        fi
+        sleep 0.1
+        _w=$((_w + 1))
+    done
+    return 1
+}
+
+read_motor_xy() {
+    _M=$(cat "$MOTOR" 2>/dev/null)
+    CURR_X=$(printf '%s\n' "$_M" | awk '/-------------- motor x/{f=1; next} /-------------- motor y/{f=0} f && /curr step/{print $4; exit}')
+    CURR_Y=$(printf '%s\n' "$_M" | awk '/-------------- motor y/{f=1} f && /curr step/{print $4; exit}')
+    case "$CURR_X" in ''|*[!0-9]*) CURR_X=1975 ;; esac
+    case "$CURR_Y" in ''|*[!0-9]*) CURR_Y=718 ;; esac
+}
+
+if [ -e "$MOTOR" ]; then
     case "$DIR" in
-        autotest|calibrate)
-            echo "autotest" > /proc/XmMotor 2>/dev/null
-            echo "{\"status\": \"ok\", \"direction\": \"$DIR\"}"
-            exit 0
-            ;;
-        center)
-            echo "setstep 1975 20 718 20" > /proc/XmMotor 2>/dev/null
-            echo "{\"status\": \"ok\", \"direction\": \"$DIR\"}"
-            exit 0
-            ;;
         preset_list)
             PRESETS_JSON="{"
             SEP=""
@@ -84,24 +174,83 @@ if [ -e /proc/XmMotor ]; then
             echo "{\"status\": \"ok\", \"presets\": $PRESETS_JSON}"
             exit 0
             ;;
+    esac
+
+    if [ -f "$REBOOT_FLAG" ]; then
+        echo '{"status": "error", "message": "Перезагрузка камеры, PTZ временно недоступен"}'
+        exit 0
+    fi
+
+    case "$DIR" in
+        autotest|calibrate)
+            acquire_lock
+            if [ -f "$REBOOT_FLAG" ]; then
+                echo '{"status": "error", "message": "Перезагрузка камеры, PTZ временно недоступен"}'
+                exit 0
+            fi
+            wait_motor_idle >/dev/null 2>&1
+            echo "autotest" > "$MOTOR" 2>/dev/null
+            wait_motor_idle >/dev/null 2>&1
+            echo "{\"status\": \"ok\", \"direction\": \"$DIR\"}"
+            exit 0
+            ;;
+        center)
+            acquire_lock
+            if [ -f "$REBOOT_FLAG" ]; then
+                echo '{"status": "error", "message": "Перезагрузка камеры, PTZ временно недоступен"}'
+                exit 0
+            fi
+            if ! wait_motor_idle; then
+                echo '{"status": "error", "message": "Двигатель PTZ не завершил движение"}'
+                exit 0
+            fi
+            echo "setstep 1975 20 718 20" > "$MOTOR" 2>/dev/null
+            wait_motion_cycle >/dev/null 2>&1
+            echo "{\"status\": \"ok\", \"direction\": \"$DIR\"}"
+            exit 0
+            ;;
         preset_save)
             P_NUM=$(echo "$QUERY_STRING" | sed -n 's/.*num=\([0-9]*\).*/\1/p')
             [ -z "$P_NUM" ] && P_NUM=1
-            CURR_X=$(cat /proc/XmMotor | awk '/-------------- motor x/{f=1; next} /-------------- motor y/{f=0} f && /curr step/{print $4}')
-            CURR_Y=$(cat /proc/XmMotor | awk '/-------------- motor y/{f=1} f && /curr step/{print $4}')
-            [ -z "$CURR_X" ] && CURR_X=1975
-            [ -z "$CURR_Y" ] && CURR_Y=718
+            case "$P_NUM" in ''|*[!0-9]*) P_NUM=1 ;; esac
+            acquire_lock
+            if [ -f "$REBOOT_FLAG" ]; then
+                echo '{"status": "error", "message": "Перезагрузка камеры, PTZ временно недоступен"}'
+                exit 0
+            fi
+            if ! wait_motor_idle; then
+                echo '{"status": "error", "message": "Двигатель PTZ не завершил движение"}'
+                exit 0
+            fi
+            read_motor_xy
             mkdir -p /mnt/mtd/Config 2>/dev/null
-            echo "$CURR_X $CURR_Y" > "/mnt/mtd/Config/preset_${P_NUM}.txt"
+            P_TMP="/mnt/mtd/Config/preset_${P_NUM}.tmp"
+            echo "$CURR_X $CURR_Y" > "$P_TMP"
+            mv -f "$P_TMP" "/mnt/mtd/Config/preset_${P_NUM}.txt" 2>/dev/null || cp "$P_TMP" "/mnt/mtd/Config/preset_${P_NUM}.txt" 2>/dev/null
+            rm -f "$P_TMP" 2>/dev/null
+            sync
             echo "{\"status\": \"ok\", \"message\": \"Пресет $P_NUM сохранен ($CURR_X, $CURR_Y)\", \"x\": $CURR_X, \"y\": $CURR_Y}"
             exit 0
             ;;
         preset_goto)
             P_NUM=$(echo "$QUERY_STRING" | sed -n 's/.*num=\([0-9]*\).*/\1/p')
             [ -z "$P_NUM" ] && P_NUM=1
+            case "$P_NUM" in ''|*[!0-9]*) P_NUM=1 ;; esac
             if [ -f "/mnt/mtd/Config/preset_${P_NUM}.txt" ]; then
                 read -r P_X P_Y < "/mnt/mtd/Config/preset_${P_NUM}.txt"
-                echo "setstep $P_X 20 $P_Y 20" > /proc/XmMotor 2>/dev/null
+                case "$P_X" in ''|*[!0-9]*) P_X=1975 ;; esac
+                case "$P_Y" in ''|*[!0-9]*) P_Y=718 ;; esac
+                acquire_lock
+                if [ -f "$REBOOT_FLAG" ]; then
+                    echo '{"status": "error", "message": "Перезагрузка камеры, PTZ временно недоступен"}'
+                    exit 0
+                fi
+                if ! wait_motor_idle; then
+                    echo '{"status": "error", "message": "Двигатель PTZ не завершил движение"}'
+                    exit 0
+                fi
+                echo "setstep $P_X 20 $P_Y 20" > "$MOTOR" 2>/dev/null
+                wait_motion_cycle >/dev/null 2>&1
                 echo "{\"status\": \"ok\", \"message\": \"Переход к пресету $P_NUM ($P_X, $P_Y)\", \"x\": $P_X, \"y\": $P_Y}"
             else
                 echo "{\"status\": \"error\", \"message\": \"Пресет $P_NUM еще не был сохранен!\"}"
@@ -147,11 +296,25 @@ if [ -e /proc/XmMotor ]; then
         esac
     fi
 
-    # Read current step positions
-    CURR_X=$(cat /proc/XmMotor | awk '/-------------- motor x/{f=1; next} /-------------- motor y/{f=0} f && /curr step/{print $4}')
-    CURR_Y=$(cat /proc/XmMotor | awk '/-------------- motor y/{f=1} f && /curr step/{print $4}')
-    [ -z "$CURR_X" ] && CURR_X=1975
-    [ -z "$CURR_Y" ] && CURR_Y=718
+    case "$DIR" in
+        DirectionStop|Stop|stop)
+            echo "{\"status\": \"ok\", \"direction\": \"$DIR\"}"
+            exit 0
+            ;;
+    esac
+
+    acquire_lock
+    if [ -f "$REBOOT_FLAG" ]; then
+        echo '{"status": "error", "message": "Перезагрузка камеры, PTZ временно недоступен"}'
+        exit 0
+    fi
+    if ! wait_motor_idle; then
+        echo '{"status": "error", "message": "Двигатель PTZ не завершил движение"}'
+        exit 0
+    fi
+
+    # Read current step positions once the motor is settled
+    read_motor_xy
 
     NEW_X=$CURR_X
     NEW_Y=$CURR_Y
@@ -185,8 +348,8 @@ if [ -e /proc/XmMotor ]; then
             NEW_X=$((CURR_X + STEP))
             NEW_Y=$((CURR_Y - STEP))
             ;;
-        DirectionStop|Stop|stop)
-            echo "{\"status\": \"ok\", \"direction\": \"$DIR\"}"
+        *)
+            echo '{"status": "error", "message": "Unknown direction"}'
             exit 0
             ;;
     esac
@@ -197,7 +360,12 @@ if [ -e /proc/XmMotor ]; then
     [ "$NEW_Y" -lt 0 ] && NEW_Y=0
     [ "$NEW_Y" -gt 1436 ] && NEW_Y=1436
 
-    echo "setstep $NEW_X 20 $NEW_Y 20" > /proc/XmMotor 2>/dev/null
+    if [ "$NEW_X" = "$CURR_X" ] && [ "$NEW_Y" = "$CURR_Y" ]; then
+        echo "{\"status\": \"ok\", \"direction\": \"$DIR\", \"curr_x\": $NEW_X, \"curr_y\": $NEW_Y, \"step\": $STEP}"
+        exit 0
+    fi
+    echo "setstep $NEW_X 20 $NEW_Y 20" > "$MOTOR" 2>/dev/null
+    wait_motion_cycle >/dev/null 2>&1
     echo "{\"status\": \"ok\", \"direction\": \"$DIR\", \"curr_x\": $NEW_X, \"curr_y\": $NEW_Y, \"step\": $STEP}"
     exit 0
 fi
